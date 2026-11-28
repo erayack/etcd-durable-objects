@@ -2,8 +2,12 @@ package tests
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"testing"
 	"time"
@@ -15,13 +19,46 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+func clientConfiguration(t *testing.T) client.Config {
+	t.Helper()
+	endpoint := os.Getenv("DEMO_ENDPOINT")
+	address := endpoint
+	if parsed, err := url.Parse(endpoint); err == nil && parsed.Host != "" {
+		address = parsed.Host
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil || (host != "localhost" && (net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback())) {
+		t.Fatal("integration tests require a loopback endpoint")
+	}
+	config := client.Config{Endpoints: []string{endpoint}, DialTimeout: 3 * time.Second}
+	if path := os.Getenv("ETCD_CA_FILE"); path != "" {
+		pem, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(pem) {
+			t.Fatal("invalid test CA")
+		}
+		config.TLS = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12, ServerName: os.Getenv("ETCD_SERVER_NAME")}
+		certPath, keyPath := os.Getenv("ETCD_CLIENT_CERT"), os.Getenv("ETCD_CLIENT_KEY")
+		if certPath != "" || keyPath != "" {
+			cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			config.TLS.Certificates = []tls.Certificate{cert}
+		}
+	}
+	return config
+}
 func connection(t *testing.T) (*client.Client, context.Context) {
 	t.Helper()
 	endpoint := os.Getenv("DEMO_ENDPOINT")
 	if endpoint == "" {
 		t.Skip("set DEMO_ENDPOINT to the isolated local adapter")
 	}
-	c, err := client.New(client.Config{Endpoints: []string{endpoint}, DialTimeout: 3 * time.Second})
+	c, err := client.New(clientConfiguration(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +70,7 @@ func connection(t *testing.T) (*client.Client, context.Context) {
 func key(t *testing.T) string {
 	prefix := fmt.Sprintf("/tests/%s/%d", t.Name(), time.Now().UnixNano())
 	t.Cleanup(func() {
-		c, err := client.New(client.Config{Endpoints: []string{os.Getenv("DEMO_ENDPOINT")}, DialTimeout: 2 * time.Second})
+		c, err := client.New(clientConfiguration(t))
 		if err != nil {
 			t.Error(err)
 			return

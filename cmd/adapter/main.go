@@ -11,7 +11,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -94,22 +93,29 @@ func (s *server) call(ctx context.Context, args map[string]any) (*result, error)
 	req.Header.Set("Content-Type", "application/json")
 	response, err := s.http.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
 		return nil, status.Error(codes.Unavailable, "Durable Object backend unavailable")
 	}
 	defer response.Body.Close()
 	var r result
-	if err = json.NewDecoder(io.LimitReader(response.Body, 8<<20)).Decode(&r); err != nil {
+	body, readErr := io.ReadAll(io.LimitReader(response.Body, (8<<20)+1))
+	if readErr != nil || len(body) > 8<<20 {
+		return nil, status.Error(codes.Unavailable, "Durable Object response exceeds its size limit")
+	}
+	if err = json.Unmarshal(body, &r); err != nil {
 		return nil, status.Error(codes.Unavailable, "invalid Durable Object response")
 	}
 	if r.Error != nil {
-		code := map[string]codes.Code{"invalid_argument": codes.InvalidArgument, "resource_exhausted": codes.ResourceExhausted, "not_found": codes.NotFound, "already_exists": codes.AlreadyExists, "unimplemented": codes.Unimplemented}[r.Error.Code]
+		code := map[string]codes.Code{"invalid_argument": codes.InvalidArgument, "resource_exhausted": codes.ResourceExhausted, "not_found": codes.NotFound, "already_exists": codes.AlreadyExists, "unimplemented": codes.Unimplemented, "permission_denied": codes.PermissionDenied}[r.Error.Code]
 		if code == codes.OK {
 			code = codes.Internal
 		}
 		return nil, status.Error(code, r.Error.Message)
 	}
-	if response.StatusCode != http.StatusOK {
-		return nil, status.Error(codes.Unavailable, "Durable Object HTTP error")
+	if response.StatusCode != http.StatusOK || r.Revision < 1 {
+		return nil, status.Error(codes.Unavailable, "invalid Durable Object status or revision")
 	}
 	return &r, nil
 }
@@ -245,19 +251,21 @@ func (s *server) poll(ctx context.Context, w *watching, key, end []byte, after i
 func (s *server) Watch(stream pb.Watch_WatchServer) error {
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
-	requests := make(chan *pb.WatchRequest, 8)
-	errs := make(chan error, 1)
+	type input struct {
+		request *pb.WatchRequest
+		err     error
+	}
+	requests := make(chan input, 8)
 	ready := make(chan notification, 32)
 	go func() {
 		for {
 			q, err := stream.Recv()
-			if err != nil {
-				errs <- err
+			select {
+			case requests <- input{request: q, err: err}:
+			case <-ctx.Done():
 				return
 			}
-			select {
-			case requests <- q:
-			case <-ctx.Done():
+			if err != nil {
 				return
 			}
 		}
@@ -274,12 +282,18 @@ func (s *server) Watch(stream pb.Watch_WatchServer) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case err := <-errs:
-			if errors.Is(err, io.EOF) {
-				return nil
+		case message := <-requests:
+			if message.err != nil {
+				if errors.Is(message.err, io.EOF) {
+					requests = nil
+					if len(watches) == 0 {
+						return nil
+					}
+					continue
+				}
+				return message.err
 			}
-			return err
-		case q := <-requests:
+			q := message.request
 			if create := q.GetCreateRequest(); create != nil {
 				id := create.WatchId
 				if id == 0 {
@@ -305,11 +319,16 @@ func (s *server) Watch(stream pb.Watch_WatchServer) error {
 				if create.Fragment {
 					reason = "watch fragmentation is not supported"
 				}
+				for _, filter := range create.Filters {
+					if filter != pb.WatchCreateRequest_NOPUT && filter != pb.WatchCreateRequest_NODELETE {
+						reason = "unknown watch filter"
+					}
+				}
 				if watches[id] != nil {
 					reason = "watch ID already exists"
 				}
 				if reason != "" {
-					if err = send(&pb.WatchResponse{Header: header(current.Revision), WatchId: id, Canceled: true, CancelReason: reason}); err != nil {
+					if err = send(&pb.WatchResponse{Header: header(current.Revision), WatchId: -1, Created: true, Canceled: true, CancelReason: reason}); err != nil {
 						return err
 					}
 					continue
@@ -361,6 +380,9 @@ func (s *server) Watch(stream pb.Watch_WatchServer) error {
 				if err := send(&pb.WatchResponse{Header: header(w.cursor), WatchId: w.id, Canceled: true, CancelReason: "Durable Object backend unavailable; reconnect with the last event revision + 1"}); err != nil {
 					return err
 				}
+				if requests == nil && len(watches) == 0 {
+					return nil
+				}
 				continue
 			}
 			if n.r.Revision > w.cursor {
@@ -395,20 +417,20 @@ func main() {
 	listen := flag.String("listen", "127.0.0.1:23790", "loopback-only plaintext gRPC endpoint")
 	backend := flag.String("backend", "http://127.0.0.1:18787", "local workerd Durable Object backend")
 	flag.Parse()
-	host, _, err := net.SplitHostPort(*listen)
-	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
-		log.Fatal("gRPC listener must use a loopback IP address")
+	cert, key, clientCA := os.Getenv("ETCD_TLS_CERT"), os.Getenv("ETCD_TLS_KEY"), os.Getenv("ETCD_TLS_CLIENT_CA")
+	tlsOptions, err := transportOptions(cert, key, clientCA)
+	if err != nil {
+		log.Fatal(err)
 	}
-	u, err := url.Parse(*backend)
-	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Path != "" {
-		log.Fatal("storage backend must use http://127.0.0.1 without a path")
+	if err = validateEndpoints(*listen, *backend, len(tlsOptions) > 0); err != nil {
+		log.Fatal(err)
 	}
 	l, err := net.Listen("tcp", *listen)
 	if err != nil {
 		log.Fatal(err)
 	}
-	s := &server{backend: *backend, http: &http.Client{Timeout: 3 * time.Second}}
-	g := grpc.NewServer(grpc.MaxRecvMsgSize(1 << 20))
+	s := &server{backend: *backend, http: backendHTTPClient()}
+	g := grpc.NewServer(append(tlsOptions, grpc.MaxRecvMsgSize(1<<20))...)
 	pb.RegisterKVServer(g, s)
 	pb.RegisterWatchServer(g, s)
 	pb.RegisterLeaseServer(g, s)

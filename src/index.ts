@@ -1,4 +1,11 @@
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import { connectContainer, relaySockets, socketOptions } from "./transport";
+
+export type EtcdEnvironment = Env & {
+  ETCD_TLS_CERT?: string;
+  ETCD_TLS_KEY?: string;
+  ETCD_TLS_CLIENT_CA?: string;
+};
 
 type KV = {key: string; value: string; create_revision: number; mod_revision: number; version: number; lease: string};
 type Row = Record<string, any>;
@@ -27,9 +34,9 @@ function encoded(row: Row): KV {
     mod_revision:row.mod_revision, version:row.version, lease:row.lease};
 }
 
-export class EtcdStore extends DurableObject {
+export class EtcdStore extends DurableObject<EtcdEnvironment> {
   private sql: SqlStorage;
-  constructor(ctx: DurableObjectState, env: Env) {
+  constructor(ctx: DurableObjectState, env: EtcdEnvironment) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
     this.sql.exec(`
@@ -142,8 +149,8 @@ export class EtcdStore extends DurableObject {
       }
       case "events": {
         if (!Number.isSafeInteger(a.after_revision) || a.after_revision<0) fail("invalid_argument","invalid watch revision");
-        const eventPage=this.rows("SELECT revision FROM events WHERE revision>? ORDER BY revision,seq LIMIT 512",a.after_revision);
-        const completeRevisionBoundary=eventPage.length===512 ? eventPage[eventPage.length-1].revision : this.revision();
+        const eventPage=this.rows("SELECT revision FROM events WHERE revision>? ORDER BY revision,seq LIMIT 128",a.after_revision);
+        const completeRevisionBoundary=eventPage.length===128 ? eventPage[eventPage.length-1].revision : this.revision();
         const key=bytes(a.key), end=a.range_end ? bytes(a.range_end) : null;
         let query="SELECT payload FROM events WHERE revision>? AND revision<=? AND key";
         let args:any[]=[a.after_revision,completeRevisionBoundary,key];
@@ -188,12 +195,37 @@ export class EtcdStore extends DurableObject {
     }
     return {revision:this.revision(),...result};
   }
+  async connect(socket: Socket): Promise<void> {
+    await connectContainer(this.ctx, this.env, socket);
+  }
   async fetch(request: Request): Promise<Response> {
-    if(request.method!=="POST") return Response.json({error:{code:"invalid_argument",message:"POST JSON only"}},{status:405});
-    const text=await request.text();
-    if(text.length>16384) return Response.json({error:{code:"resource_exhausted",message:"request too large"}},{status:413});
+    if(request.method!=="POST") return Response.json({error:{code:"invalid_argument",message:"POST JSON only"}},{status:405,headers:{Allow:"POST"}});
+    if (request.headers.has("Origin")) return Response.json({error:{code:"permission_denied",message:"browser-origin RPC is not allowed"}},{status:403});
+    if (request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !== "application/json")
+      return Response.json({error:{code:"invalid_argument",message:"application/json is required"}},{status:415});
     let body: any;
-    try { body=JSON.parse(text); } catch { return Response.json({error:{code:"invalid_argument",message:"invalid JSON"}},{status:400}); }
+    const reader = request.body?.getReader();
+    try {
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      if (reader) {
+        for (;;) {
+          const {done, value} = await reader.read();
+          if (done) break;
+          totalBytes += value.byteLength;
+          if (totalBytes > 16384) {
+            await reader.cancel();
+            return Response.json({error:{code:"resource_exhausted",message:"request too large"}},{status:413});
+          }
+          chunks.push(value);
+        }
+      }
+      const payload = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) { payload.set(chunk, offset); offset += chunk.byteLength; }
+      body = JSON.parse(new TextDecoder("utf-8", {fatal:true,ignoreBOM:false}).decode(payload));
+    } catch { return Response.json({error:{code:"invalid_argument",message:"invalid JSON"}},{status:400}); }
+    finally { reader?.releaseLock(); }
     return this.ctx.blockConcurrencyWhile(async () => {
       let response: Response;
       try {
@@ -209,7 +241,19 @@ export class EtcdStore extends DurableObject {
     });
   }
 }
+export class StoreRpc extends WorkerEntrypoint<EtcdEnvironment, {objectId: string}> {
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.protocol !== "http:" || url.hostname !== "store.internal" || url.pathname !== "/rpc" || request.method !== "POST")
+      return new Response("Forbidden", {status:403});
+    return this.env.STORE.get(this.env.STORE.idFromString(this.ctx.props.objectId)).fetch(request);
+  }
+}
 export default {
+  async connect(socket: Socket, env: EtcdEnvironment): Promise<void> {
+    const upstream = env.STORE.getByName("local-demo").connect("etcd:23790", socketOptions);
+    await relaySockets(socket, upstream);
+  },
   async fetch(request: Request, env: {STORE: DurableObjectNamespace}): Promise<Response> {
     if(new URL(request.url).pathname!=="/rpc") return new Response("DO-etcd: use POST /rpc",{status:404});
     return env.STORE.getByName("local-demo").fetch(request);

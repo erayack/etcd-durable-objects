@@ -1,0 +1,3 @@
+ETCD_TLS_CERT="PEM server certificate chain"
+ETCD_TLS_KEY="PEM server private key"
+ETCD_TLS_CLIENT_CA="PEM CA certificate used to verify clients"

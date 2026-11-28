@@ -13,7 +13,7 @@ import (
 
 func alarmRuns(t *testing.T) int64 {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:18787/rpc", bytes.NewBufferString(`{"op":"stats"}`))
+	req, err := http.NewRequest(http.MethodPost, storageURL(t), bytes.NewBufferString(`{"op":"stats"}`))
 	if err != nil {
 		t.Fatal(err)
 	}

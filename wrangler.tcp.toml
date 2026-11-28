@@ -1,0 +1,26 @@
+name = "do-etcd-tcp"
+main = "src/index.ts"
+compatibility_date = "2026-11-19"
+workers_dev = false
+preview_urls = false
+
+[observability]
+enabled = false
+
+[[connect]]
+protocol = "tcp"
+port = 23791
+
+[[durable_objects.bindings]]
+name = "STORE"
+class_name = "EtcdStore"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["EtcdStore"]
+
+[[containers]]
+class_name = "EtcdStore"
+image = "./Dockerfile"
+max_instances = 1
+instance_type = "lite"
